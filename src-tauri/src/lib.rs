@@ -89,6 +89,14 @@ fn migrate_legacy_layout() {
     }
 }
 
+/// 第二个实例启动时是否应唤出已有窗口。
+///
+/// 计划任务/开机自启会用 `--minimized` 拉起第二份:已有实例在跑时不该弹窗;
+/// 用户手动双击(无该参数)则把窗口唤出来。
+fn should_surface_on_second_instance(args: &[String]) -> bool {
+    !args.iter().any(|a| a == "--minimized")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // 行业标准布局:config/ 与 data/ 跟随程序目录;
@@ -105,6 +113,17 @@ pub fn run() {
     let db_url_for_plugin = format!("sqlite:{}", db_path.to_string_lossy().replace('\\', "/"));
 
     let app = tauri::Builder::default()
+        // 单实例必须第一个注册:第二个进程要在其余插件/setup 之前被拦下并退出,
+        // 否则仍会建第二套托盘/数据库连接。Windows 下靠命名互斥体 +
+        // WM_COPYDATA 把「又点了一次」通知到已运行的实例。
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // 计划任务/开机自启的 --minimized 第二次启动:已有实例在跑,不打扰
+            if !should_surface_on_second_instance(&args) {
+                return;
+            }
+            // 用户再次双击:不新开进程,只唤出已有实例的窗口(不存在则重建)
+            crate::utils::window_manager::show_or_create(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -646,5 +665,14 @@ mod tests {
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 单实例回调的判定:手动双击要唤出窗口;`--minimized`(自启动)不弹窗。
+    #[test]
+    fn second_instance_minimized_does_not_surface() {
+        let manual = vec!["sparrow.exe".to_string()];
+        assert!(should_surface_on_second_instance(&manual));
+        let minimized = vec!["sparrow.exe".to_string(), "--minimized".to_string()];
+        assert!(!should_surface_on_second_instance(&minimized));
     }
 }
