@@ -34,18 +34,30 @@ async function fetchAssetSize(url: string): Promise<number | null> {
   }
 }
 
-// 悬停气泡的富文本片段缓存:同一条目反复悬停不重复走 IPC + 文件读取。
-// 取舍:items.id 是 INTEGER PRIMARY KEY AUTOINCREMENT(永不复用),按 id
-// 缓存不会串条目;条目被编辑保存后 html_path 置 NULL,气泡按 html_path
-// 门禁直接退回纯文本,不会读到过期片段。只缓存成功结果,失败下次还能重试。
-const richPreviewCache = new Map<number, string | null>();
+// 悬停气泡的富文本片段缓存:key 绑定 id + html_path 作为内容版本。
+// 条目编辑后 id 不变,但富文本会写到新的 html_path(后端每次编辑生成
+// edit-{id}-{millis}.html),按 html_path 区分版本才不会复用旧片段。
+// 只缓存成功取到的非空片段:null / 空串 / invoke 失败一律不写入,
+// 文件暂时不可读或后端短暂失败后,下一次悬停会重新请求并自动恢复。
+const richPreviewCache = new Map<string, string>();
 
-async function fetchRichPreview(id: number): Promise<string | null> {
-  if (richPreviewCache.has(id)) return richPreviewCache.get(id) ?? null;
+function richPreviewCacheKey(id: number, htmlPath: string): string {
+  return `${id}\u0000${htmlPath}`;
+}
+
+function isUsableRichHtml(html: unknown): html is string {
+  return typeof html === 'string' && html.trim().length > 0;
+}
+
+async function fetchRichPreview(id: number, htmlPath: string): Promise<string | null> {
+  const key = richPreviewCacheKey(id, htmlPath);
+  const cached = richPreviewCache.get(key);
+  if (cached !== undefined) return cached;
   try {
     const res = await invoke<{ html: string | null }>('get_rich_preview', { id });
     const html = res?.html ?? null;
-    richPreviewCache.set(id, html);
+    if (!isUsableRichHtml(html)) return null;
+    richPreviewCache.set(key, html);
     return html;
   } catch {
     return null;
@@ -108,13 +120,20 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   onToggleFavorite,
   onPreview,
 }: Props) {
+  const filePath = item.file_path;
   const isImage = item.type === CT.Image;
-  const imageSrc = isImage && item.file_path ? convertFileSrc(item.file_path) : null;
+  const imageSrc = isImage && filePath ? convertFileSrc(filePath) : null;
   const [imageFailed, setImageFailed] = useState(false);
-  const [imgSize, setImgSize] = useState<{ w: number; h: number } | null>(null);
-  const [fileSize, setFileSize] = useState<number | null>(() =>
-    item.file_path ? fileSizeCache.get(item.file_path) ?? null : null
-  );
+  // 尺寸/大小都与 file_path 绑定:虚拟列表复用组件实例换条目时,
+  // 路径不匹配的旧状态立即失效,不会先闪一帧上一条记录的值
+  const [imgSizeEntry, setImgSizeEntry] = useState<{ path: string; w: number; h: number } | null>(null);
+  const [fileSizeEntry, setFileSizeEntry] = useState<{ path: string; size: number | null } | null>(null);
+  const imgSize = imgSizeEntry && imgSizeEntry.path === filePath ? imgSizeEntry : null;
+  const fileSize = filePath
+    ? fileSizeEntry && fileSizeEntry.path === filePath
+      ? fileSizeEntry.size
+      : fileSizeCache.get(filePath) ?? null
+    : null;
   const [mousePos, setMousePos] = useState<{ x: number; y: number } | null>(null);
   // 跟随窗口尺寸:不挂到 state 上,用户缩窗时预览会停留在旧的 innerWidth
   // 计算的位置,被窗口边缘切掉。resize 事件让它进入重渲染即可
@@ -136,10 +155,11 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     { left: number; top: number; flipUp: boolean; maxHeight: number } | null
   >(null);
   const tipCloseTimer = useRef<number | undefined>(undefined);
-  // 气泡里的富文本片段:连 id 一起存,换条目时旧片段立即失效。
+  // 气泡里的富文本片段:连 id + html_path 一起存,换条目或条目被编辑
+  // (html_path 变化)时旧片段立即失效。
   // 未到位时气泡仍是纯文本(渐进增强,不阻塞 hover)
-  const [tipRich, setTipRich] = useState<{ id: number; html: string | null } | null>(null);
-  // 请求序号:气泡关闭或换条目时推进,晚到的响应据此丢弃
+  const [tipRich, setTipRich] = useState<{ id: number; htmlPath: string; html: string | null } | null>(null);
+  // 请求序号:气泡关闭、换条目或 html_path 变化时推进,晚到的响应据此丢弃
   const tipRichReq = useRef(0);
   const groups = useClipboardStore((s) => s.groups);
   // 连续粘贴(框选模式):选中态用明显的包围框描边 + 粘贴顺序徽标,
@@ -186,11 +206,13 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     // 富格式条目:顺手拉净化片段,到位后气泡换成图文 iframe;
     // 无 html_path / 拉取失败 / 拉取中,气泡都维持现有纯文本形态
     if (!item.html_path) return;
+    const id = item.id;
+    const htmlPath = item.html_path;
     const seq = ++tipRichReq.current;
-    void fetchRichPreview(item.id).then((html) => {
-      // 气泡已关闭、已换条目或又发起了新请求 → 丢弃这次响应
+    void fetchRichPreview(id, htmlPath).then((html) => {
+      // 气泡已关闭、已换条目、条目已编辑或又发起了新请求 → 丢弃这次响应
       if (tipRichReq.current !== seq) return;
-      setTipRich({ id: item.id, html });
+      setTipRich({ id, htmlPath, html });
     });
   }, [item.id, item.html_path]);
 
@@ -206,9 +228,15 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   const cancelTipClose = useCallback(() => window.clearTimeout(tipCloseTimer.current), []);
 
   // 只渲染当前条目的片段(虚拟列表复用实例时旧片段立刻失效);
-  // 再压一道 html_path 门禁:富格式被清空后即使状态还没清也不显示旧图文
+  // 再压一道 id + html_path 门禁:条目被编辑后(html_path 变化)即使状态
+  // 还没清也不显示旧图文
   const tipRichHtml =
-    tipRich && tipRich.id === item.id && item.html_path ? tipRich.html : null;
+    tipRich &&
+    tipRich.id === item.id &&
+    tipRich.htmlPath === item.html_path &&
+    item.html_path
+      ? tipRich.html
+      : null;
 
   const handleMouseEnter = useCallback((e: React.MouseEvent) => {
     setMousePos({ x: e.clientX, y: e.clientY });
@@ -235,25 +263,22 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   // Fix #5: Reset imageFailed when item.file_path changes
   useEffect(() => {
     setImageFailed(false);
-    setImgSize(null);
-  }, [item.file_path]);
+  }, [filePath]);
 
-  // 文件大小按需取一次(数字级缓存,几乎不占内存)
+  // 文件大小按需取一次(数字级缓存,几乎不占内存)。
+  // 结果连同发起时的 file_path 写入;路径变化/卸载时 cleanup 作废在途请求,
+  // 防止旧图片的迟到响应覆盖当前条目状态
   useEffect(() => {
-    if (!imageSrc || !item.file_path) return;
-    const filePath = item.file_path; // capture locally to avoid ! assertion
-    if (fileSize !== null || fileSizeCache.has(filePath)) {
-      if (fileSize === null) setFileSize(fileSizeCache.get(filePath) ?? null);
-      return;
-    }
+    if (!imageSrc || !filePath) return;
+    if (fileSizeCache.has(filePath)) return;
     let cancelled = false;
     fetchAssetSize(imageSrc).then((size) => {
       if (cancelled) return;
       if (size !== null) fileSizeCache.set(filePath, size);
-      setFileSize(size);
+      setFileSizeEntry({ path: filePath, size });
     });
     return () => { cancelled = true; };
-  }, [imageSrc, item.file_path, fileSize]);
+  }, [imageSrc, filePath]);
 
   const renderImagePreview = () => {
     // 设计尺寸:image 350x300 + 容器 18px(2*8 padding + 2*1 border)= 368x318。
@@ -302,9 +327,14 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
             className="h-11 w-11 rounded-lg border border-hairline object-cover flex-shrink-0"
             onError={() => setImageFailed(true)}
             onLoad={(e) => {
-              if (!imgSize) {
-                setImgSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
-              }
+              if (!filePath) return;
+              const w = e.currentTarget.naturalWidth;
+              const h = e.currentTarget.naturalHeight;
+              setImgSizeEntry((prev) =>
+                prev && prev.path === filePath && prev.w === w && prev.h === h
+                  ? prev
+                  : { path: filePath, w, h }
+              );
             }}
             onMouseEnter={handleMouseEnter}
             onMouseMove={handleMouseMove}

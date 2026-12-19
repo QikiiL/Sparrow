@@ -123,6 +123,8 @@ pub struct CycleReport {
     ///
     /// 单个 blob 上传失败同样**不**中断整轮：失败的 blob 不写进
     /// `uploaded_blobs`，下一轮自动重试；快照仍照常上传，文本条目先同步过去。
+    /// 本地附件缺失 / 空文件 / 超限 / 读取失败同样计入（不再静默当作成功），
+    /// 下一轮重试。
     pub upload_failed: u32,
 }
 
@@ -133,6 +135,8 @@ pub struct CycleReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageOutcome {
     Inserted,
+    /// 并发冲突：该 content_hash 已存在（只刷新 last_used_at，按 Ignored 处理）
+    Existing,
     Skipped(&'static str),
 }
 
@@ -677,6 +681,7 @@ async fn insert_record(ctx: &CycleCtx, rec: &SyncRecord) -> Result<InsertOutcome
     if rec.kind == 2 {
         return Ok(match insert_image(ctx, rec).await? {
             ImageOutcome::Inserted => InsertOutcome::Inserted { skipped_formats: 0 },
+            ImageOutcome::Existing => InsertOutcome::Ignored,
             ImageOutcome::Skipped(reason) => InsertOutcome::ImageSkipped(reason),
         });
     }
@@ -730,10 +735,11 @@ async fn insert_record(ctx: &CycleCtx, rec: &SyncRecord) -> Result<InsertOutcome
         }
     };
 
-    sqlx::query(
+    let res = sqlx::query(
         "INSERT INTO items (type, content, content_hash, preview, html_path, rtf_path,
                             created_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, datetime(? / 1000, 'unixepoch'), datetime(? / 1000, 'unixepoch'))",
+         VALUES (?, ?, ?, ?, ?, ?, datetime(? / 1000, 'unixepoch'), datetime(? / 1000, 'unixepoch'))
+         ON CONFLICT DO NOTHING",
     )
     .bind(rec.kind)
     .bind(content)
@@ -746,6 +752,17 @@ async fn insert_record(ctx: &CycleCtx, rec: &SyncRecord) -> Result<InsertOutcome
     .execute(&ctx.db)
     .await
     .map_err(db_err)?;
+
+    if res.rows_affected() == 0 {
+        // 并发写入（采集线程/另一同步）抢先插入同一 content_hash：
+        // 与开头命中已有记录语义一致，只刷新 last_used_at，不覆盖其他列
+        sqlx::query("UPDATE items SET last_used_at = datetime('now') WHERE content_hash = ?")
+            .bind(&rec.hash)
+            .execute(&ctx.db)
+            .await
+            .map_err(db_err)?;
+        return Ok(InsertOutcome::Ignored);
+    }
 
     Ok(InsertOutcome::Inserted { skipped_formats })
 }
@@ -813,9 +830,10 @@ async fn insert_image(ctx: &CycleCtx, rec: &SyncRecord) -> Result<ImageOutcome, 
     }
 
     let file_path = path.to_string_lossy().to_string();
-    sqlx::query(
+    let res = sqlx::query(
         "INSERT INTO items (type, content, content_hash, file_path, preview, created_at, last_used_at)
-         VALUES (2, ?, ?, ?, ?, datetime(? / 1000, 'unixepoch'), datetime(? / 1000, 'unixepoch'))",
+         VALUES (2, ?, ?, ?, ?, datetime(? / 1000, 'unixepoch'), datetime(? / 1000, 'unixepoch'))
+         ON CONFLICT DO NOTHING",
     )
     .bind(IMAGE_PREVIEW)
     .bind(&rec.hash)
@@ -826,6 +844,16 @@ async fn insert_image(ctx: &CycleCtx, rec: &SyncRecord) -> Result<ImageOutcome, 
     .execute(&ctx.db)
     .await
     .map_err(db_err)?;
+
+    if res.rows_affected() == 0 {
+        // 并发写入抢先插入了同 content_hash：只刷新 last_used_at，不覆盖其他列
+        sqlx::query("UPDATE items SET last_used_at = datetime('now') WHERE content_hash = ?")
+            .bind(&rec.hash)
+            .execute(&ctx.db)
+            .await
+            .map_err(db_err)?;
+        return Ok(ImageOutcome::Existing);
+    }
 
     Ok(ImageOutcome::Inserted)
 }
@@ -932,7 +960,9 @@ async fn land_format(
 }
 
 /// 执行一条 `Delete`：先取 `file_path`/`html_path`/`rtf_path` 再删行，
-/// 最后按各自目录守卫删文件。
+/// 最后按各自目录守卫删文件。富文本文件删除前与过期清理共用
+/// [`crate::count_format_path_references`] 检查是否仍被其他条目引用，
+/// 仍被引用或检查失败时保留文件，避免共享同一路径的其他条目丢附件。
 async fn delete_local(
     db: &SqlitePool,
     images_dir: &Path,
@@ -960,10 +990,16 @@ async fn delete_local(
         if let Some(path) = file_path {
             remove_local_image(images_dir, &path);
         }
-        // 富文本副本必须跟着条目一起删：留下孤儿文件会被 image_cleanup 之外
-        // 的清理路径漏掉，白占磁盘
+        // 行已删除，此时引用计数不含本条；仍命中说明其他条目共享该路径
         for path in [html_path, rtf_path].into_iter().flatten() {
-            remove_local_format(formats_dir, &path);
+            if path.trim().is_empty() {
+                continue;
+            }
+            match crate::count_format_path_references(db, &path).await {
+                Ok(0) => remove_local_format(formats_dir, &path),
+                Ok(_) => {}
+                Err(_) => eprintln!("sync: keep format file (引用检查失败)"),
+            }
         }
     }
     Ok(true)
@@ -1029,9 +1065,11 @@ fn append_tombstone_records(snap: &mut Snapshot, tombstones: &[Tombstone]) {
 /// 两者共用同一份 `uploaded_blobs` 去重集合 —— 它们都是内容寻址对象，
 /// 键就是内容 hash，落在同一个 `blobs/` 前缀下。
 ///
-/// 返回**上传失败的 blob 数**。单个 blob 上传失败（2 次尝试后仍 5xx/超时）
-/// 只跳过它本身：不写进 `uploaded_blobs`（下一轮自动重试）、不中止整轮，
+/// 返回**上传失败的 blob 数**。单个 blob 上传失败（2 次尝试后仍 5xx/超时），
+/// 或本地附件缺失 / 空文件 / 超限 / 读取失败，都只跳过它本身：计入失败数、
+/// 不写进 `uploaded_blobs`（下一轮自动重试）、不中止整轮，
 /// 否则一张传不上去的大图会让整轮永远 error，`last_sync_at` 永不更新。
+/// 缺失附件不能静默当作成功（否则远端只有图片元数据没有 blob），失败必须可观测。
 /// 只有结构性错误（读库失败等）才返回 `Err`。
 async fn upload_blobs(
     ctx: &CycleCtx,
@@ -1073,21 +1111,42 @@ async fn upload_blobs(
         i += 1;
         // 进度点只带序号与总数（不含文件名/路径/hash）
         (ctx.emit)(syncing_status(st, format!("上传附件 {i}/{total}")));
-        let Some(path) = images
-            .iter()
-            .find(|(hash, _)| hash == &rec.hash)
-            .and_then(|(_, path)| path.clone())
-        else {
+        let Some((_, db_file_path)) = images.iter().find(|(hash, _)| hash == &rec.hash) else {
             eprintln!("sync: skip blob {} (无本地文件)", short_id(&rec.hash));
+            failed += 1;
             continue;
         };
-
-        let Some(bytes) = read_blob_file(&path, max_bytes).await? else {
-            eprintln!(
-                "sync: skip blob {} (文件缺失或超过大小上限)",
-                short_id(&rec.hash)
-            );
+        // 与快照阶段共用同一套路径解析：file_path 无效/缺失时按
+        // images_dir/{hash 前 16 位}.png 回退，避免快照有记录但 blob 传不上去
+        let Some(path) = snapshot::resolve_image_file(
+            db_file_path.as_deref(),
+            &ctx.images_dir,
+            &rec.hash,
+        ) else {
+            eprintln!("sync: skip blob {} (无本地文件)", short_id(&rec.hash));
+            failed += 1;
             continue;
+        };
+        let path = path.to_string_lossy().to_string();
+        let bytes = match read_blob_file(&path, max_bytes).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                eprintln!(
+                    "sync: skip blob {} (文件缺失、为空或超过大小上限)",
+                    short_id(&rec.hash)
+                );
+                failed += 1;
+                continue;
+            }
+            Err(e) => {
+                eprintln!(
+                    "sync: skip blob {} (读取失败 kind={})",
+                    short_id(&rec.hash),
+                    e.kind.as_str()
+                );
+                failed += 1;
+                continue;
+            }
         };
 
         let key = blob_key(&rec.hash);
@@ -1147,9 +1206,8 @@ async fn upload_blobs(
 enum BlobUpload {
     /// 已上传（或本来就在 `done` 里）
     Uploaded,
-    /// 没有可上传的内容（无本地文件 / 超限 / hash 不符）—— 不计上传失败
-    Skipped,
-    /// 远端 PUT 失败（已重试 [`BLOB_PUT_ATTEMPTS`] 次）—— 计入 `upload_failed`
+    /// 未能上传（无本地文件 / 读取失败 / 超限 / 空文件 / hash 不符 / 远端 PUT 失败）
+    /// —— 计入 `upload_failed`，不写 `uploaded_blobs`，下一轮重试
     Failed,
 }
 
@@ -1157,7 +1215,7 @@ enum BlobUpload {
 ///
 /// 读取后必须自校验 `sha256(bytes) == blob_hash`：快照构建完成到此刻之间文件
 /// 可能被改写（用户编辑条目会换 content_hash，但删除/清理可能留下半截文件）。
-/// 不一致就跳过 —— 下一轮快照重算会得出新的 blob hash，自然重试。
+/// 不一致就按失败处理 —— 下一轮快照重算会得出新的 blob hash，自然重试。
 async fn upload_one_blob(
     ctx: &CycleCtx,
     st: &mut SyncStateFile,
@@ -1171,28 +1229,39 @@ async fn upload_one_blob(
     }
     if !is_blob_hash(blob_hash) {
         eprintln!("sync: skip format blob {} (hash 非法)", short_id(blob_hash));
-        return Ok(BlobUpload::Skipped);
+        return Ok(BlobUpload::Failed);
     }
     let Some(path) = path else {
         eprintln!(
             "sync: skip format blob {} (无本地文件)",
             short_id(blob_hash)
         );
-        return Ok(BlobUpload::Skipped);
+        return Ok(BlobUpload::Failed);
     };
-    let Some(bytes) = read_blob_file(path, max_bytes).await? else {
-        eprintln!(
-            "sync: skip format blob {} (文件缺失或超过大小上限)",
-            short_id(blob_hash)
-        );
-        return Ok(BlobUpload::Skipped);
+    let bytes = match read_blob_file(path, max_bytes).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            eprintln!(
+                "sync: skip format blob {} (文件缺失、为空或超过大小上限)",
+                short_id(blob_hash)
+            );
+            return Ok(BlobUpload::Failed);
+        }
+        Err(e) => {
+            eprintln!(
+                "sync: skip format blob {} (读取失败 kind={})",
+                short_id(blob_hash),
+                e.kind.as_str()
+            );
+            return Ok(BlobUpload::Failed);
+        }
     };
     if sha256_hex(&bytes) != blob_hash {
         eprintln!(
             "sync: skip format blob {} (内容与 hash 不符)",
             short_id(blob_hash)
         );
-        return Ok(BlobUpload::Skipped);
+        return Ok(BlobUpload::Failed);
     }
 
     let key = blob_key(blob_hash);
@@ -1245,14 +1314,14 @@ async fn format_rows(
     Ok(out)
 }
 
-/// 读一个 blob 源文件（在阻塞池里跑）；缺失/非文件/超限返回 None。
+/// 读一个 blob 源文件（在阻塞池里跑）；缺失/非文件/空文件/超限返回 None。
 async fn read_blob_file(path: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, SyncError> {
     let path = path.to_string();
     io(move || {
         let Ok(meta) = std::fs::metadata(&path) else {
             return Ok(None);
         };
-        if !meta.is_file() || meta.len() > max_bytes {
+        if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
             return Ok(None);
         }
         std::fs::read(&path).map(Some).map_err(|e| {
@@ -2836,6 +2905,49 @@ mod tests {
         );
     }
 
+    /// 删除条目时：仍被其他条目（html_path 或 rtf_path 任一列）引用的格式文件
+    /// 必须保留，直到最后一个引用它的条目也被删除。
+    #[tokio::test]
+    async fn delete_local_keeps_format_files_referenced_by_other_items() {
+        let backend = Arc::new(MockBackend::default());
+        let dir = temp_dir();
+        let ctx = make_ctx(backend, &dir).await;
+        std::fs::create_dir_all(&ctx.formats_dir).expect("建 formats 目录");
+
+        let hash1 = "1111aaaa1111aaaa1111aaaa1111aaaa";
+        let hash2 = "2222bbbb2222bbbb2222bbbb2222bbbb";
+        let shared = ctx.formats_dir.join("shared.html");
+        let only_rtf = ctx.formats_dir.join("only.rtf");
+        std::fs::write(&shared, b"<html>shared</html>").expect("写 shared");
+        std::fs::write(&only_rtf, b"{\\rtf1 only}").expect("写 only");
+        insert_rich_text_row(&ctx.db, hash1, "第一条", &shared, &only_rtf).await;
+        // 第二条在 rtf_path 列引用同一个文件（跨列引用也应视为仍被引用）
+        sqlx::query(
+            "INSERT INTO items (type, content, content_hash, preview, html_path, rtf_path)
+             VALUES (0, '第二条', ?, NULL, NULL, ?)",
+        )
+        .bind(hash2)
+        .bind(shared.to_string_lossy().to_string())
+        .execute(&ctx.db)
+        .await
+        .expect("插入共享引用条目");
+
+        assert!(
+            delete_local(&ctx.db, &ctx.images_dir, &ctx.formats_dir, hash1)
+                .await
+                .expect("删第一条")
+        );
+        assert!(shared.exists(), "仍被其他条目的 rtf_path 引用时不得删除");
+        assert!(!only_rtf.exists(), "无其他引用的 rtf 应随条目删除");
+
+        assert!(
+            delete_local(&ctx.db, &ctx.images_dir, &ctx.formats_dir, hash2)
+                .await
+                .expect("删第二条")
+        );
+        assert!(!shared.exists(), "最后一个引用条目删除后文件才可删除");
+    }
+
     /// 远端缺 blob（上传失败/被清理）→ 纯文本照常插入，该格式置 NULL 并计数。
     #[tokio::test]
     async fn missing_format_blob_still_inserts_text() {
@@ -3010,6 +3122,235 @@ mod tests {
             "第二轮必须补传成功的 hash"
         );
         assert!(backend.exists(&key), "远端最终要有这个 blob");
+    }
+
+    /// DB 里的 `file_path` 失效时，上传 blob 必须与快照阶段共用同一套回退逻辑
+    /// （`images_dir/{hash 前 16 位}.png`），否则快照有记录、blob 永远传不上去。
+    #[tokio::test]
+    async fn upload_image_blob_uses_hash_filename_fallback() {
+        let backend = Arc::new(MockBackend::default());
+        let dir = temp_dir();
+        let ctx = make_ctx(Arc::clone(&backend), &dir).await;
+
+        let hash = "11223344556677889900aabbccddeeff";
+        let bytes: Vec<u8> = (1u8..=16).collect();
+        std::fs::create_dir_all(&ctx.images_dir).expect("建 images 目录");
+        let fallback = ctx.images_dir.join(format!("{}.png", &hash[..16]));
+        std::fs::write(&fallback, &bytes).expect("写回退文件");
+        // DB 里的 file_path 指向不存在的文件 → 必须回退到按 hash 命名的文件
+        insert_image_row(&ctx.db, hash, &dir.join("gone.png").to_string_lossy()).await;
+
+        let report = run_cycle(&ctx).await.expect("周期");
+        assert_eq!(report.upload_failed, 0, "回退命中不该计上传失败");
+        assert_eq!(report.skipped_images, 0, "回退命中不算跳过图片");
+        assert!(report.uploaded, "首次应上传快照");
+        let key = format!("blobs/{hash}.dat");
+        assert!(backend.exists(&key), "回退文件对应的 blob 必须上传成功");
+        assert!(
+            state::load_or_init(&ctx.state_path)
+                .uploaded_blobs
+                .contains(&hash.to_string()),
+            "上传成功后应记入 uploaded_blobs"
+        );
+    }
+
+    /// 本地附件缺失时上传必须计入 `upload_failed`、不记 `uploaded_blobs`；
+    /// 附件补齐后下一轮自动补传（不能静默当作成功）。
+    #[tokio::test]
+    async fn missing_image_blob_upload_is_counted_and_retried() {
+        let backend = Arc::new(MockBackend::default());
+        let dir = temp_dir();
+        let ctx = make_ctx(Arc::clone(&backend), &dir).await;
+
+        let hash = "ffeeddccbbaa99887766554433221100";
+        let bytes: Vec<u8> = (0u8..16).collect();
+        insert_image_row(
+            &ctx.db,
+            hash,
+            &ctx.images_dir.join("missing.png").to_string_lossy(),
+        )
+        .await;
+
+        let snap = Snapshot {
+            v: 2,
+            device_id: "dev-test".to_string(),
+            device_name: "test".to_string(),
+            generated_at: 0,
+            records: vec![SyncRecord {
+                hash: hash.to_string(),
+                kind: 2,
+                content: None,
+                preview: Some("[图片]".to_string()),
+                created_at: 1,
+                updated_at: 1,
+                deleted_at: None,
+                blob_size: Some(bytes.len() as u64),
+                html_blob: None,
+                html_size: None,
+                rtf_blob: None,
+                rtf_size: None,
+            }],
+        };
+        let mut st = state::load_or_init(&ctx.state_path);
+        let failed = upload_blobs(&ctx, &mut st, &snap)
+            .await
+            .expect("upload_blobs");
+        assert_eq!(failed, 1, "缺失附件必须计入 upload_failed，不能静默成功");
+        assert!(
+            !st.uploaded_blobs.contains(&hash.to_string()),
+            "失败不得标记已上传"
+        );
+
+        // 补齐回退文件后重试：同一份状态上第二轮应传上去
+        std::fs::create_dir_all(&ctx.images_dir).expect("建 images 目录");
+        let fallback = ctx.images_dir.join(format!("{}.png", &hash[..16]));
+        std::fs::write(&fallback, &bytes).expect("写回退文件");
+        let failed = upload_blobs(&ctx, &mut st, &snap)
+            .await
+            .expect("upload_blobs 重试");
+        assert_eq!(failed, 0, "补齐附件后不该再失败");
+        assert!(
+            st.uploaded_blobs.contains(&hash.to_string()),
+            "重试成功应记入 uploaded_blobs"
+        );
+        assert!(
+            backend.exists(&format!("blobs/{hash}.dat")),
+            "远端应有 blob"
+        );
+    }
+
+    /// 启动迁移的去重：旧库（无 html_path/rtf_path、无唯一索引）先补列，
+    /// 合并同 content_hash 的重复行（保留收藏/分组/文件路径，汇总 copy_count、
+    /// 时间戳），空 hash 行不动；建唯一索引且重放幂等。
+    #[tokio::test]
+    async fn migration_dedupes_content_hash_and_preserves_user_data() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("连接内存库");
+        // 旧版表结构（无 html_path/rtf_path，无 content_hash 唯一索引）
+        for ddl in [
+            "CREATE TABLE groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, \
+             icon TEXT DEFAULT '📁', sort_order INTEGER DEFAULT 0, \
+             created_at TEXT DEFAULT (datetime('now')))",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, type INTEGER NOT NULL, \
+             content TEXT, content_hash TEXT NOT NULL, file_path TEXT, preview TEXT, \
+             copy_count INTEGER DEFAULT 1, is_favorite INTEGER DEFAULT 0, \
+             group_id INTEGER REFERENCES groups(id), \
+             created_at TEXT DEFAULT (datetime('now')), \
+             last_used_at TEXT DEFAULT (datetime('now')))",
+            "INSERT INTO groups (id, name) VALUES (7, 'g')",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.expect("旧版表结构");
+        }
+        // 三条同 hash 的重复行：收藏/有分组/有文件路径的是第二条
+        sqlx::query(
+            "INSERT INTO items (type, content, content_hash, file_path, copy_count, is_favorite,
+                                group_id, created_at, last_used_at)
+             VALUES (0, 'same', 'dup', NULL, 1, 0, NULL,
+                     '2020-01-01 00:00:00', '2020-01-02 00:00:00'),
+                    (0, 'same', 'dup', '/img/x.png', 3, 1, 7,
+                     '2019-01-01 00:00:00', '2020-01-05 00:00:00'),
+                    (0, 'same', 'dup', '  ', 2, 0, NULL,
+                     '2019-06-01 00:00:00', '2019-06-01 00:00:00')",
+        )
+        .execute(&pool)
+        .await
+        .expect("插入重复行");
+        // 空 hash 行不参与去重与唯一约束
+        sqlx::query(
+            "INSERT INTO items (type, content, content_hash) VALUES (0, 'e1', ''), (0, 'e2', '')",
+        )
+        .execute(&pool)
+        .await
+        .expect("插入空 hash 行");
+
+        crate::run_startup_migrations(&pool)
+            .await
+            .expect("执行启动迁移");
+
+        let rows = sqlx::query(
+            "SELECT content, copy_count, is_favorite, group_id, file_path, created_at, last_used_at
+             FROM items WHERE content_hash = 'dup'",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("查询去重后的行");
+        assert_eq!(rows.len(), 1, "同 content_hash 的重复行必须合并为一行");
+        let row = &rows[0];
+        assert_eq!(
+            row.get::<String, _>("content"),
+            "same",
+            "保留行内容不变"
+        );
+        assert_eq!(
+            row.get::<i64, _>("copy_count"),
+            6,
+            "copy_count 必须汇总（1+3+2）"
+        );
+        assert_eq!(row.get::<i64, _>("is_favorite"), 1, "收藏状态必须保留");
+        assert_eq!(
+            row.get::<Option<i64>, _>("group_id"),
+            Some(7),
+            "非空 group_id 必须保留"
+        );
+        assert_eq!(
+            row.get::<Option<String>, _>("file_path").as_deref(),
+            Some("/img/x.png"),
+            "非空 file_path 必须保留"
+        );
+        assert_eq!(
+            row.get::<String, _>("created_at"),
+            "2019-01-01 00:00:00",
+            "created_at 取最早"
+        );
+        assert_eq!(
+            row.get::<String, _>("last_used_at"),
+            "2020-01-05 00:00:00",
+            "last_used_at 取最新"
+        );
+
+        let empty_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE content_hash = ''")
+                .fetch_one(&pool)
+                .await
+                .expect("计数");
+        assert_eq!(empty_count, 2, "空 content_hash 行必须原样保留");
+
+        // 唯一索引生效：同 hash 再插一行会撞唯一约束；无目标 ON CONFLICT DO NOTHING 影响 0 行
+        let dup_insert = sqlx::query(
+            "INSERT INTO items (type, content, content_hash) VALUES (0, 'again', 'dup')",
+        )
+        .execute(&pool)
+        .await;
+        assert!(dup_insert.is_err(), "重复 content_hash 必须被唯一索引拒绝");
+        let noop = sqlx::query(
+            "INSERT INTO items (type, content, content_hash) VALUES (0, 'again', 'dup') \
+             ON CONFLICT DO NOTHING",
+        )
+        .execute(&pool)
+        .await
+        .expect("无目标 ON CONFLICT DO NOTHING 必须可用");
+        assert_eq!(noop.rows_affected(), 0, "冲突时不应插入新行");
+
+        // 重放启动迁移必须幂等（不报错、数据不变）
+        crate::run_startup_migrations(&pool)
+            .await
+            .expect("重放启动迁移必须幂等");
+        let dup_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE content_hash = 'dup'")
+                .fetch_one(&pool)
+                .await
+                .expect("计数");
+        assert_eq!(dup_count, 1, "重放不得改变去重结果");
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
+            .fetch_one(&pool)
+            .await
+            .expect("计数");
+        assert_eq!(total, 3, "去重后 1 条 dup + 2 条空 hash，重放后不变");
+
+        pool.close().await;
     }
 
     /// 单个图片 blob 下载失败不能拖垮整轮：文本仍要落库，图片计入 skipped。

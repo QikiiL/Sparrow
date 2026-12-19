@@ -167,19 +167,11 @@ pub fn run() {
                     .await
                     .expect("Failed to set busy timeout");
 
-                // Run migrations manually
-                for migration in get_migrations() {
-                    sqlx::query(migration.sql)
-                        .execute(&pool)
-                        .await
-                        .expect("Failed to run migration");
-                }
-
-                // 003(html_path/rtf_path)不在共用迁移列表里(ALTER 非幂等,
-                // 见 get_migrations 注释),单独走列探测守卫式执行
-                apply_rich_format_columns(&pool)
+                // 建表 / 富文本列 / 重复记录合并 / 索引按固定顺序执行：
+                // 旧库先去重再建唯一索引，新库先建表再补富文本列（见函数注释）
+                run_startup_migrations(&pool)
                     .await
-                    .expect("Failed to apply migration 003_add_rich_formats");
+                    .expect("Failed to run startup migrations");
 
                 pool
             });
@@ -447,6 +439,20 @@ pub fn run() {
     });
 }
 
+/// 统计仍引用该富文本路径的条目数（html_path 或 rtf_path 命中）。
+/// 过期清理与同步删除共用这一判断；查询失败由调用方按“仍被引用”处理，
+/// 宁可留下孤儿文件，也不能删掉其他条目仍在使用的格式文件。
+pub(crate) async fn count_format_path_references(
+    db: &sqlx::sqlite::SqlitePool,
+    path: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE html_path = ? OR rtf_path = ?")
+        .bind(path)
+        .bind(path)
+        .fetch_one(db)
+        .await
+}
+
 async fn cleanup_expired_items(app_handle: &tauri::AppHandle) {
     use tauri::Manager;
     let settings = services::settings_service::load_settings(app_handle);
@@ -510,7 +516,14 @@ async fn cleanup_expired_items(app_handle: &tauri::AppHandle) {
                 services::image_cleanup::remove_image_file(app_handle, path);
             }
             for path in [html_path, rtf_path].into_iter().flatten() {
-                services::image_cleanup::remove_format_file(app_handle, path);
+                if path.trim().is_empty() {
+                    continue;
+                }
+                match count_format_path_references(&pool, path).await {
+                    Ok(0) => services::image_cleanup::remove_format_file(app_handle, path),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("Cleanup error (check format reference): {}", e),
+                }
             }
         }
     }
@@ -540,13 +553,151 @@ fn get_migrations() -> Vec<tauri_plugin_sql::Migration> {
         },
         // 注意:003_add_rich_formats **不能**进这份共用列表。
         // 这份列表同时被两处消费:(a) 插件注册(前端 Database.load 按版本表
-        // 执行,不会重复);(b) lib.rs setup 里的手动循环——**每次启动无条件
-        // 重放全部迁移并 .expect()**。001/002 全是 IF NOT EXISTS 所以安全;
+        // 执行,不会重复);(b) lib.rs setup 里的启动迁移——**每次启动无条件
+        // 重放全部迁移并 .expect()**。001/002 幂等所以安全;
         // 003 是 ALTER TABLE ADD COLUMN,非幂等,重放即 duplicate column
         // panic。因此 003 走带列探测守卫的 apply_rich_format_columns(),
-        // 在手动循环之后单独执行。未来新增迁移:要么写成幂等 SQL 进这份
+        // 在启动迁移里按阶段单独执行。未来新增迁移:要么写成幂等 SQL 进这份
         // 列表,要么同样走守卫式单独执行。
     ]
+}
+
+/// 全新库 / 旧库升级共用的启动迁移顺序：
+/// 1. 旧库（items 表已存在）：先守卫式补齐 html_path/rtf_path，再把同
+///    content_hash 的重复行合并（含富文本路径）并删除多余行；
+/// 2. 重放 001/002：旧库此时已无重复行，001 的唯一索引可以正常建立；
+///    全新库在 001 里直接建基础表与唯一索引；
+/// 3. 全新库：001 刚建好基础表，再守卫式补上 html_path/rtf_path（旧库为 no-op）。
+async fn run_startup_migrations(pool: &sqlx::sqlite::SqlitePool) -> Result<(), String> {
+    let items_exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'items'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("检查 items 表是否存在失败: {}", e))?;
+
+    if items_exists > 0 {
+        apply_rich_format_columns(pool).await?;
+        dedupe_duplicate_items(pool).await?;
+    }
+
+    for migration in get_migrations() {
+        sqlx::query(migration.sql)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("执行迁移 {} 失败: {}", migration.description, e))?;
+    }
+
+    // 全新库由 001 刚建出基础表（无富文本列）；已有库列已在前一步补齐，这里 no-op
+    apply_rich_format_columns(pool).await
+}
+
+/// 重复行合并：保留行优先收藏 / 有分组 / 有文件路径（并列取最小 id），
+/// 汇总 copy_count、收藏状态与时间戳；group_id / file_path / html_path /
+/// rtf_path 逐列补齐——保留行已有有效值（非 NULL 且 TRIM 后非空）时绝不覆盖，
+/// 缺失或仅空白时才从同 hash 的其他行按 last_used_at DESC, id ASC 取有效值。
+/// 空 content_hash 表示历史缺失哈希，不参与合并与唯一约束。
+/// 必须在 html_path/rtf_path 已存在时调用。
+async fn dedupe_duplicate_items(pool: &sqlx::sqlite::SqlitePool) -> Result<(), String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("开启去重事务失败: {}", e))?;
+    sqlx::query(
+        "WITH dup_groups AS (
+             SELECT content_hash,
+                    MAX(is_favorite) AS is_favorite,
+                    SUM(COALESCE(copy_count, 1)) AS copy_count,
+                    MIN(created_at) AS created_at,
+                    MAX(last_used_at) AS last_used_at
+             FROM items
+             WHERE content_hash <> ''
+             GROUP BY content_hash
+             HAVING COUNT(*) > 1
+         ),
+         ranked AS (
+             SELECT id, content_hash,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY content_hash
+                        ORDER BY is_favorite DESC,
+                                 (group_id IS NOT NULL) DESC,
+                                 (NULLIF(TRIM(file_path), '') IS NOT NULL) DESC,
+                                 id ASC
+                    ) AS rn
+             FROM items
+             WHERE content_hash <> ''
+         ),
+         keep AS (
+             SELECT g.content_hash, g.is_favorite, g.copy_count, g.created_at, g.last_used_at,
+                    r.id AS keep_id
+             FROM dup_groups AS g
+             JOIN ranked AS r ON r.content_hash = g.content_hash AND r.rn = 1
+         )
+         UPDATE items
+         SET is_favorite = keep.is_favorite,
+             copy_count = keep.copy_count,
+             created_at = COALESCE(keep.created_at, items.created_at),
+             last_used_at = COALESCE(keep.last_used_at, items.last_used_at),
+             group_id = COALESCE(
+                 items.group_id,
+                 (SELECT d.group_id FROM items AS d
+                  WHERE d.content_hash = items.content_hash AND d.group_id IS NOT NULL
+                  ORDER BY d.last_used_at DESC, d.id ASC LIMIT 1)
+             ),
+             file_path = COALESCE(
+                 NULLIF(TRIM(items.file_path), ''),
+                 (SELECT d.file_path FROM items AS d
+                  WHERE d.content_hash = items.content_hash
+                    AND NULLIF(TRIM(d.file_path), '') IS NOT NULL
+                  ORDER BY d.last_used_at DESC, d.id ASC LIMIT 1)
+             ),
+             html_path = CASE
+                 WHEN NULLIF(TRIM(items.html_path), '') IS NOT NULL THEN items.html_path
+                 ELSE (SELECT d.html_path FROM items AS d
+                       WHERE d.content_hash = items.content_hash
+                         AND NULLIF(TRIM(d.html_path), '') IS NOT NULL
+                       ORDER BY d.last_used_at DESC, d.id ASC LIMIT 1)
+             END,
+             rtf_path = CASE
+                 WHEN NULLIF(TRIM(items.rtf_path), '') IS NOT NULL THEN items.rtf_path
+                 ELSE (SELECT d.rtf_path FROM items AS d
+                       WHERE d.content_hash = items.content_hash
+                         AND NULLIF(TRIM(d.rtf_path), '') IS NOT NULL
+                       ORDER BY d.last_used_at DESC, d.id ASC LIMIT 1)
+             END
+         FROM keep
+         WHERE items.id = keep.keep_id",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("合并重复条目失败: {}", e))?;
+
+    sqlx::query(
+        "DELETE FROM items
+         WHERE content_hash <> ''
+           AND id NOT IN (
+               SELECT id FROM (
+                   SELECT id,
+                          ROW_NUMBER() OVER (
+                              PARTITION BY content_hash
+                              ORDER BY is_favorite DESC,
+                                       (group_id IS NOT NULL) DESC,
+                                       (NULLIF(TRIM(file_path), '') IS NOT NULL) DESC,
+                                       id ASC
+                          ) AS rn
+                   FROM items
+                   WHERE content_hash <> ''
+               )
+               WHERE rn = 1
+           )",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| format!("删除重复条目失败: {}", e))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| format!("提交去重事务失败: {}", e))
 }
 
 /// 003 的应用逻辑:PRAGMA table_info 探测 items 现有列,
@@ -665,6 +816,122 @@ mod tests {
 
         pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 旧库升级：重复行合并必须发生在删除之前，并合并/保留 html_path、rtf_path；
+    /// 保留行已有的有效路径不被覆盖，仅空白路径视为无效并回退到其他重复行的有效值。
+    #[tokio::test]
+    async fn startup_migration_merges_rich_paths_before_dedup() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("连接内存库");
+        sqlx::query(include_str!("../migrations/001_create_tables.sql"))
+            .execute(&pool)
+            .await
+            .expect("建基础表");
+        sqlx::query("DROP INDEX IF EXISTS ux_items_content_hash")
+            .execute(&pool)
+            .await
+            .expect("模拟无唯一索引的旧库");
+        for ddl in [
+            "ALTER TABLE items ADD COLUMN html_path TEXT",
+            "ALTER TABLE items ADD COLUMN rtf_path TEXT",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.expect("模拟旧库已有富文本列");
+        }
+
+        // 组 A：保留行（收藏）有有效 html_path 与仅空白 rtf_path；
+        // 另一行带不同 html_path 与有效 rtf_path -> html 保留、rtf 补齐。
+        // 组 B：保留行（最小 id）无富文本路径 -> 从另一行补齐。
+        sqlx::query(
+            "INSERT INTO items (type, content, content_hash, is_favorite, last_used_at,
+                                html_path, rtf_path, copy_count)
+             VALUES (0, 'A', 'dupA', 1, '2020-01-02 00:00:00', '/keep.html', '   ', 1),
+                    (0, 'A', 'dupA', 0, '2020-01-05 00:00:00', '/other.html', '/fill.rtf', 2),
+                    (0, 'B', 'dupB', 0, '2020-01-01 00:00:00', NULL, '  ', 1),
+                    (0, 'B', 'dupB', 0, '2020-01-03 00:00:00', '/fallback.html', '/fallback.rtf', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("插入重复行");
+
+        run_startup_migrations(&pool)
+            .await
+            .expect("执行启动迁移");
+
+        let a: (Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT html_path, rtf_path, copy_count FROM items WHERE content_hash = 'dupA'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("组 A 应合并为一行");
+        assert_eq!(a.0.as_deref(), Some("/keep.html"), "已有有效 html_path 不得被覆盖");
+        assert_eq!(a.1.as_deref(), Some("/fill.rtf"), "缺失/空白 rtf_path 必须从重复行补齐");
+        assert_eq!(a.2, 3, "copy_count 仍应汇总");
+
+        let b: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT html_path, rtf_path FROM items WHERE content_hash = 'dupB'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("组 B 应合并为一行");
+        assert_eq!(b.0.as_deref(), Some("/fallback.html"));
+        assert_eq!(b.1.as_deref(), Some("/fallback.rtf"));
+
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
+            .fetch_one(&pool)
+            .await
+            .expect("计数");
+        assert_eq!(total, 2, "两个重复组各保留一行");
+
+        // 重放幂等：不报错、结果不变
+        run_startup_migrations(&pool)
+            .await
+            .expect("重放启动迁移");
+        let again: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT html_path, rtf_path FROM items WHERE content_hash = 'dupA'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("重放后仍可查");
+        assert_eq!(again.0.as_deref(), Some("/keep.html"));
+        assert_eq!(again.1.as_deref(), Some("/fill.rtf"));
+
+        pool.close().await;
+    }
+
+    /// 全新安装：启动迁移负责建表、建唯一索引并补齐富文本列，且可重复执行。
+    #[tokio::test]
+    async fn startup_migration_on_fresh_database_is_complete_and_idempotent() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("连接内存库");
+
+        run_startup_migrations(&pool).await.expect("首次启动迁移");
+        run_startup_migrations(&pool).await.expect("重放启动迁移");
+
+        let columns: Vec<(i64, String)> = sqlx::query_as("PRAGMA table_info(items)")
+            .fetch_all(&pool)
+            .await
+            .expect("读表结构");
+        let names: Vec<String> = columns.into_iter().map(|(_, n)| n).collect();
+        assert!(names.contains(&"html_path".to_string()), "html_path 必须存在: {:?}", names);
+        assert!(names.contains(&"rtf_path".to_string()), "rtf_path 必须存在: {:?}", names);
+
+        sqlx::query("INSERT INTO items (type, content, content_hash) VALUES (0, 'x', 'h1')")
+            .execute(&pool)
+            .await
+            .expect("首条插入");
+        let dup = sqlx::query("INSERT INTO items (type, content, content_hash) VALUES (0, 'x', 'h1')")
+            .execute(&pool)
+            .await;
+        assert!(dup.is_err(), "唯一索引必须生效");
+
+        pool.close().await;
     }
 
     /// 单实例回调的判定:手动双击要唤出窗口;`--minimized`(自启动)不弹窗。

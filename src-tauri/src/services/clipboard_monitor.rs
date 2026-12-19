@@ -394,6 +394,57 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 一条捕获写入数据库的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistOutcome {
+    /// 新插入一行
+    Inserted,
+    /// content_hash 已存在（并发写入或重复复制）：只刷新 last_used_at，返回条目 id
+    Updated(i64),
+    /// 冲突后记录又被并发删除，本轮不提交 last_hash，下一轮重试
+    NotFound,
+}
+
+/// 幂等写入一条捕获：`INSERT ... ON CONFLICT DO NOTHING`，冲突时刷新已有记录的
+/// `last_used_at`。只有返回 Ok 才代表已成功入库或确认已有记录。
+async fn persist_capture(
+    db: &SqlitePool,
+    item_type: i32,
+    content: &str,
+    hash: &str,
+    file_path: Option<&str>,
+    preview: &str,
+    html_path: Option<&str>,
+    rtf_path: Option<&str>,
+) -> Result<PersistOutcome, sqlx::Error> {
+    let inserted = sqlx::query(
+        "INSERT INTO items (type, content, content_hash, file_path, preview, html_path, rtf_path) \
+         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    )
+    .bind(item_type)
+    .bind(content)
+    .bind(hash)
+    .bind(file_path)
+    .bind(preview)
+    .bind(html_path)
+    .bind(rtf_path)
+    .execute(db)
+    .await?;
+    if inserted.rows_affected() > 0 {
+        return Ok(PersistOutcome::Inserted);
+    }
+    let id: Option<i64> = sqlx::query_scalar(
+        "UPDATE items SET last_used_at = datetime('now') WHERE content_hash = ? RETURNING id",
+    )
+    .bind(hash)
+    .fetch_optional(db)
+    .await?;
+    Ok(match id {
+        Some(id) => PersistOutcome::Updated(id),
+        None => PersistOutcome::NotFound,
+    })
+}
+
 pub struct ClipboardMonitor {
     /// 投递期间抑制采集的截止时间(毫秒时间戳,0 = 未抑制)。带 TTL:
     /// 旧实现是无限期 bool,投递链路一旦卡死(剪贴板被其他进程长期占用等),
@@ -594,35 +645,38 @@ impl ClipboardMonitor {
                     )
                 };
 
-                // Update last hash
-                {
-                    let mut last = monitor.last_hash.lock().await;
-                    *last = hash.clone();
-                }
-
                 // 图片落盘失败(磁盘满/尺寸与字节数不匹配)时不入库:留下一条
                 // 无图的 "[图片]" 死条目既显示不出、粘贴也会被路径守卫拒绝。
-                // last_hash 已在上面更新,不会对同一帧图片反复重试
+                // 不提交 last_hash:下一轮轮询会重试同一帧图片
                 if item_type == ClipboardType::Image as i32 && file_path.is_none() {
                     continue;
                 }
 
-                // Check for existing item
-                let existing = sqlx::query_scalar::<_, i64>(
-                    "SELECT id FROM items WHERE content_hash = ? LIMIT 1",
+                // 幂等入库：只有写入成功或确认已有记录后才提交 last_hash，
+                // 写库失败时保持 last_hash 不变，下一轮轮询自动重试
+                match persist_capture(
+                    &db,
+                    item_type,
+                    &content,
+                    &hash,
+                    file_path.as_deref(),
+                    &preview,
+                    html_path.as_deref(),
+                    rtf_path.as_deref(),
                 )
-                .bind(&hash)
-                .fetch_optional(&db)
-                .await;
-
-                match existing {
-                    Ok(Some(id)) => {
-                        let _ = sqlx::query(
-                            "UPDATE items SET last_used_at = datetime('now') WHERE id = ?",
-                        )
-                        .bind(id)
-                        .execute(&db)
-                        .await;
+                .await
+                {
+                    Ok(PersistOutcome::Inserted) => {
+                        *monitor.last_hash.lock().await = hash.clone();
+                        // Double-check suppress wasn't set during our write
+                        if monitor.is_suppressed() {
+                            continue;
+                        }
+                        let _ = app_handle
+                            .emit("clipboard-changed", serde_json::json!({"action": "new"}));
+                    }
+                    Ok(PersistOutcome::Updated(id)) => {
+                        *monitor.last_hash.lock().await = hash.clone();
                         // Double-check suppress wasn't set during our write
                         if monitor.is_suppressed() {
                             continue;
@@ -632,28 +686,16 @@ impl ClipboardMonitor {
                             serde_json::json!({"action": "updated", "id": id}),
                         );
                     }
-                    _ => {
-                        let result = sqlx::query(
-                            "INSERT INTO items (type, content, content_hash, file_path, preview, html_path, rtf_path) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        )
-                        .bind(item_type)
-                        .bind(&content)
-                        .bind(&hash)
-                        .bind(&file_path)
-                        .bind(&preview)
-                        .bind(&html_path)
-                        .bind(&rtf_path)
-                        .execute(&db)
-                        .await;
-
-                        if result.is_ok() {
-                            // Double-check suppress wasn't set during our write
-                            if monitor.is_suppressed() {
-                                continue;
-                            }
-                            let _ = app_handle
-                                .emit("clipboard-changed", serde_json::json!({"action": "new"}));
-                        }
+                    Ok(PersistOutcome::NotFound) => {
+                        // 冲突后记录又被并发删除：不提交 last_hash，下一轮重试
+                        eprintln!(
+                            "Clipboard item {} not found after conflict; retrying next poll",
+                            hash.chars().take(8).collect::<String>()
+                        );
+                    }
+                    Err(e) => {
+                        // 写库失败：不提交 last_hash，下一轮重试同一份内容
+                        eprintln!("Failed to save clipboard item to database: {}", e);
                     }
                 }
             }
@@ -773,6 +815,110 @@ mod tests {
         // 短 hash 不越界
         let short = "abc";
         assert_eq!(format!("{}.{}", &short[..short.len().min(16)], "rtf"), "abc.rtf");
+    }
+
+    // ---------- 幂等入库 ----------
+
+    /// 单连接内存库：内存库按连接隔离，必须锁死 1 个连接。
+    /// 001 只有基础列，`html_path`/`rtf_path` 由 003 追加（生产路径走
+    /// `lib.rs::apply_rich_format_columns`）；测试直接照抄那两条 ALTER。
+    async fn memory_pool() -> SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("连接内存库");
+        sqlx::query(include_str!("../../migrations/001_create_tables.sql"))
+            .execute(&pool)
+            .await
+            .expect("建 items 表");
+        for ddl in [
+            "ALTER TABLE items ADD COLUMN html_path TEXT",
+            "ALTER TABLE items ADD COLUMN rtf_path TEXT",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.expect("加富文本列");
+        }
+        pool
+    }
+
+    #[tokio::test]
+    async fn persist_capture_insert_is_idempotent_and_updates_existing() {
+        let pool = memory_pool().await;
+        let hash = "0123456789abcdef0123456789abcdef";
+        let content = "同一份内容";
+
+        let first = persist_capture(
+            &pool,
+            ClipboardType::Text as i32,
+            content,
+            hash,
+            None,
+            content,
+            None,
+            None,
+        )
+        .await
+        .expect("首次入库");
+        assert_eq!(first, PersistOutcome::Inserted, "首次应插入新行");
+
+        let second = persist_capture(
+            &pool,
+            ClipboardType::Text as i32,
+            content,
+            hash,
+            None,
+            content,
+            None,
+            None,
+        )
+        .await
+        .expect("同 hash 再次入库应幂等成功");
+        match second {
+            PersistOutcome::Updated(id) => assert!(id > 0, "冲突时应返回已有条目的 id"),
+            other => panic!("同 hash 第二次必须返回 Updated，实际: {other:?}"),
+        }
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items WHERE content_hash = ?")
+            .bind(hash)
+            .fetch_one(&pool)
+            .await
+            .expect("计数");
+        assert_eq!(count, 1, "同一 content_hash 只允许一行");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn persist_capture_error_is_returned_for_retry() {
+        let pool = memory_pool().await;
+        sqlx::query(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON items \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("建失败触发器");
+
+        let result = persist_capture(
+            &pool,
+            ClipboardType::Text as i32,
+            "写不进去",
+            "ffffffffffffffffffffffffffffffff",
+            None,
+            "写不进去",
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "写库失败必须返回错误，调用方才不会提交 last_hash"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
+            .fetch_one(&pool)
+            .await
+            .expect("计数");
+        assert_eq!(count, 0, "触发器拦截后表应为空");
+        pool.close().await;
     }
 
     // ---------- 捕获侧真机往返(读侧覆盖) ----------

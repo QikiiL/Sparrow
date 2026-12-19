@@ -4,6 +4,68 @@ use sqlx::sqlite::SqlitePool;
 use std::sync::LazyLock;
 use tauri::{Emitter, Manager};
 
+/// 进程内串行化「格式文件变更」的异步互斥锁:
+/// 富文本/纯文本编辑写新文件并改库、删除条目、清空历史(孤儿扫描)之间
+/// 不能交叉,否则清理端可能扫到"新文件已落盘但 DB 尚未指向"的窗口并误删。
+/// 仅由本文件内的编辑/删除/清空命令持有,它们之间无嵌套调用,不会死锁。
+static FORMAT_FILES_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// 仅当没有任何 items 记录(html_path 或 rtf_path)引用该路径时才删除格式文件。
+/// 查询失败或仍被引用时保留(宁可留孤儿文件,也不能删掉仍在使用的文件)。
+async fn remove_format_file_if_unreferenced(
+    app_handle: &tauri::AppHandle,
+    db: &SqlitePool,
+    path: &str,
+) {
+    let referenced = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM items WHERE html_path = ? OR rtf_path = ?",
+    )
+    .bind(path)
+    .bind(path)
+    .fetch_one(db)
+    .await;
+    match referenced {
+        Ok(0) => crate::services::image_cleanup::remove_format_file(app_handle, path),
+        Ok(_) => {}
+        Err(e) => eprintln!("检查格式文件引用失败,保留 {}: {}", path, e),
+    }
+}
+
+/// 以「毫秒时间戳 + 进程内自增序号」生成唯一文件名,并用 create_new 原子占位
+/// (绝不覆盖已有文件);完整写入成功后才返回路径。写失败会删掉占位文件。
+fn write_edit_html_file(
+    formats_dir: &std::path::Path,
+    id: i64,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(formats_dir).map_err(|e| format!("创建格式目录失败: {}", e))?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for _ in 0..1024 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = formats_dir.join(format!("edit-{}-{}-{}.html", id, millis, seq));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("写入富文本文件失败: {}", e));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("写入富文本文件失败: {}", e)),
+        }
+    }
+    Err("写入富文本文件失败: 无法生成唯一文件名".to_string())
+}
+
 #[tauri::command]
 pub async fn activate_item(
     app_handle: tauri::AppHandle,
@@ -63,6 +125,8 @@ fn handling_name(handling: &crate::services::paste_service::FocusHandling) -> &'
 #[tauri::command]
 pub async fn delete_item(app_handle: tauri::AppHandle, id: i64) -> Result<(), String> {
     let db = app_handle.state::<SqlitePool>();
+    // 从读取 row 到格式文件清理结束全程持锁,避免与并发编辑/清空交叉
+    let _guard = FORMAT_FILES_LOCK.lock().await;
 
     // 先取出文件路径(图片 + html/rtf 格式文件),删行后清理对应文件;
     // content_hash 一并取出:删除成功后要写同步墓碑(否则 peer 会把这条"复活")
@@ -93,9 +157,10 @@ pub async fn delete_item(app_handle: tauri::AppHandle, id: i64) -> Result<(), St
                 crate::services::image_cleanup::remove_image_file(&app_handle, &path);
             }
         }
-        // html/rtf 格式文件在删除条目时一并清理(文本条目也可能携带)
+        // html/rtf 格式文件在删除条目时一并清理(文本条目也可能携带);
+        // 历史数据里可能有其它条目引用同一撞名文件,仅无引用时才删
         for path in [html_path, rtf_path].into_iter().flatten() {
-            crate::services::image_cleanup::remove_format_file(&app_handle, &path);
+            remove_format_file_if_unreferenced(&app_handle, &*db, &path).await;
         }
         // 行已删掉才写墓碑:删除失败(上面已 early return)不入队
         if let Some(hash) = content_hash.filter(|h| !h.is_empty()) {
@@ -117,6 +182,9 @@ pub async fn clear_history(
     days: Option<i64>,
 ) -> Result<(), String> {
     let db = app_handle.state::<SqlitePool>();
+    // 从清点到孤儿扫描完成全程持锁:防止孤儿扫描与并发富文本保存
+    // (新文件已写入但 DB 尚未指向的窗口)竞争而误删新文件
+    let _guard = FORMAT_FILES_LOCK.lock().await;
 
     // 删除前先收集 content_hash:清空是"显式删除",必须给 peer 留墓碑,
     // 否则对端下次同步会把整批内容重新插回来(条件是下面 DELETE 的逐字副本)
@@ -247,8 +315,11 @@ pub async fn update_item_content(
     content: String,
 ) -> Result<(), String> {
     let db = app_handle.state::<SqlitePool>();
+    // 与格式文件变更串行化(清掉 html/rtf 涉及旧文件清理)
+    let _guard = FORMAT_FILES_LOCK.lock().await;
     let preview = build_preview(&content);
-    let hash = crate::utils::hash::compute_hash(&content);
+    // 清掉 html/rtf 后两者均为 None,组合规则退化为纯文本 hash(与旧行为等价)
+    let hash = crate::utils::hash::compute_text_combo_hash(&content, None, None);
 
     // 先取出旧格式路径,UPDATE 成功后删除对应文件
     let old_paths: Vec<(String,)> = sqlx::query_as(
@@ -277,10 +348,10 @@ pub async fn update_item_content(
         return Err("Item not found".to_string());
     }
 
-    // 删除旧格式文件(守卫式删除,删不掉不阻塞编辑——列已置 NULL,
+    // 删除旧格式文件(仅无任何条目引用时;删不掉不阻塞编辑——列已置 NULL,
     // 恢复端自然降级纯文本;残留文件由孤儿清扫回收)
     for (path,) in &old_paths {
-        crate::services::image_cleanup::remove_format_file(&app_handle, path);
+        remove_format_file_if_unreferenced(&app_handle, &*db, path).await;
     }
 
     // 让列表按新内容重查(前端监听 clipboard-changed 后整表刷新)
@@ -341,6 +412,9 @@ pub async fn update_item_rich_content(
     content: String,
     html: String,
 ) -> Result<(), String> {
+    // 与格式文件变更串行化;guard 保持到旧文件清理完成
+    let _guard = FORMAT_FILES_LOCK.lock().await;
+
     // 空内容(纯空白/只剩被删掉的危险标签)由前端改走 update_item_content,
     // 正常不会命中;命中时明确报错,不写入空格式
     let Some(fragment) = sanitize_clipboard_html(&html) else {
@@ -349,23 +423,18 @@ pub async fn update_item_rich_content(
 
     let bytes = build_cf_html(&fragment);
 
-    // 文件名带毫秒时间戳:每次编辑都是新文件,不复用旧名(否则旧路径
-    // 被覆盖后,DB 里另一条引用同一文件的条目会跟着变内容)
+    // 唯一文件名(毫秒 + 进程内自增序号 + create_new 原子占位):每次编辑
+    // 都是新文件,绝不复用/覆盖旧名(否则 DB 里另一条引用同一文件的条目
+    // 会跟着变内容,同毫秒连续保存也会撞路径)
     let formats_dir = crate::services::storage_service::formats_dir(&app_handle);
-    std::fs::create_dir_all(&formats_dir).map_err(|e| format!("创建格式目录失败: {}", e))?;
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = formats_dir.join(format!("edit-{}-{}.html", id, millis));
-    if let Err(e) = std::fs::write(&path, &bytes) {
-        return Err(format!("写入富文本文件失败: {}", e));
-    }
+    let path = write_edit_html_file(&formats_dir, id, &bytes)?;
     let new_path = path.to_string_lossy().to_string();
 
     let db = app_handle.state::<SqlitePool>();
     let preview = build_preview(&content);
-    let hash = crate::utils::hash::compute_hash(&content);
+    // 与采集端一致的三元组 hash:必须用实际写入 html 文件的 CF_HTML 字节;
+    // rich 编辑后 rtf_path 置 NULL,所以 rtf 为 None
+    let hash = crate::utils::hash::compute_text_combo_hash(&content, Some(&bytes), None);
 
     // 先取出旧格式路径,UPDATE 成功后删除对应文件
     let old_paths: Vec<(String,)> = match sqlx::query_as(
@@ -410,10 +479,13 @@ pub async fn update_item_rich_content(
         return Err("Item not found".to_string());
     }
 
-    // 删除旧格式文件(守卫式删除,删不掉不阻塞编辑——列已指向新文件,
-    // 残留文件由孤儿清扫回收)
+    // 删除旧格式文件:此时 DB 已指向新文件,仅当没有任何条目仍引用旧路径
+    // 时才删(旧撞名文件可能还被其它条目引用);删不掉不阻塞编辑,残留由
+    // 孤儿清扫回收
     for (old,) in &old_paths {
-        crate::services::image_cleanup::remove_format_file(&app_handle, old);
+        if old != &new_path {
+            remove_format_file_if_unreferenced(&app_handle, &*db, old).await;
+        }
     }
 
     // 让列表按新内容重查(前端监听 clipboard-changed 后整表刷新)
@@ -1051,5 +1123,39 @@ mod tests {
     fn sanitize_rejects_empty_input() {
         assert!(sanitize_clipboard_html("").is_none());
         assert!(sanitize_clipboard_html("   \n  ").is_none());
+    }
+
+    // ---------- 富文本编辑:唯一文件名 ----------
+
+    /// 同毫秒内连续保存(同一 id、相同字节)也必须得到互不相同的路径,
+    /// 且每个文件都真实存在、内容完整(create_new 原子占位绝不覆盖已有文件)
+    #[test]
+    fn edit_file_names_do_not_collide() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "clipboard-manager-edit-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let bytes = build_cf_html("<b>hello</b>");
+
+        let mut paths = Vec::new();
+        for _ in 0..64 {
+            let path = write_edit_html_file(&dir, 7, &bytes).expect("写入唯一文件应成功");
+            assert!(path.is_file(), "返回路径对应的文件必须存在: {}", path.display());
+            paths.push(path);
+        }
+
+        let unique: std::collections::HashSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), 64, "同一 id 连续保存必须生成唯一文件名");
+
+        for path in &paths {
+            assert_eq!(std::fs::read(path).unwrap(), bytes, "文件内容必须完整一致");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

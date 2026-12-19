@@ -246,11 +246,16 @@ fn read_format_blob(path: Option<&str>, max_bytes: u64) -> Result<Option<(String
 
 /// 定位一条图片条目的文件：先信 `file_path`，不可用时按命名约定回退到
 /// `images_dir/{hash 前 16 位}.png`（与 `clipboard_monitor::save_image_to_disk`
-/// 的落盘名一致）。
+/// 的落盘名一致）。快照构建与 blob 上传（`service::upload_blobs`）共用此逻辑，
+/// 避免出现"快照有记录但 blob 传不上去"。
 ///
 /// 0 字节文件视为缺失：写了一半/被清理工具截断的图上传上去，对端只会拿到
 /// 一张坏图。返回的路径保证存在、是文件、且非空。
-fn resolve_image_file(file_path: Option<&str>, images_dir: &Path, hash: &str) -> Option<PathBuf> {
+pub(super) fn resolve_image_file(
+    file_path: Option<&str>,
+    images_dir: &Path,
+    hash: &str,
+) -> Option<PathBuf> {
     if let Some(path) = file_path.map(str::trim).filter(|p| !p.is_empty()) {
         if is_non_empty_file(Path::new(path)) {
             return Some(PathBuf::from(path));
