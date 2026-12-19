@@ -190,18 +190,24 @@ pub async fn deliver_content(
     tokio::task::spawn_blocking(move || {
         let wrote = match item_type {
             t if t == ClipboardType::Text as i32 || t == ClipboardType::Link as i32 => {
-                // 先读格式文件:读不到(缺失/越界/IO 失败)则整体降级纯文本
-                let (html, rtf) =
-                    resolve_rich_formats(&app_handle, html_path.as_deref(), rtf_path.as_deref());
-                match choose_text_write_path(html.as_deref(), rtf.as_deref()) {
-                    // 带格式的条目每次都完整写回,不做"文本相同跳过"优化:
-                    // 剪贴板可能已被同文本的纯内容覆盖,跳过写入会把
-                    // 别人的内容顶包粘出去(这正是原 bug 的掩盖因素)
-                    TextWritePath::Rich => {
-                        write_rich_text_to_clipboard(&content, html.as_deref(), rtf.as_deref())?;
-                        true
+                if t == ClipboardType::Link as i32 {
+                    // 网址条目只写纯文本:旧数据可能还带 html_path,写富文本会把
+                    // URL 变成「网页标题」超链接,与「网址不自动解析」的约定相悖
+                    write_text_if_changed(&content)?
+                } else {
+                    // 先读格式文件:读不到(缺失/越界/IO 失败)则整体降级纯文本
+                    let (html, rtf) =
+                        resolve_rich_formats(&app_handle, html_path.as_deref(), rtf_path.as_deref());
+                    match choose_text_write_path(html.as_deref(), rtf.as_deref()) {
+                        // 带格式的条目每次都完整写回,不做"文本相同跳过"优化:
+                        // 剪贴板可能已被同文本的纯内容覆盖,跳过写入会把
+                        // 别人的内容顶包粘出去(这正是原 bug 的掩盖因素)
+                        TextWritePath::Rich => {
+                            write_rich_text_to_clipboard(&content, html.as_deref(), rtf.as_deref())?;
+                            true
+                        }
+                        TextWritePath::Plain => write_text_if_changed(&content)?,
                     }
-                    TextWritePath::Plain => write_text_if_changed(&content)?,
                 }
             }
             t if t == ClipboardType::Image as i32 => {

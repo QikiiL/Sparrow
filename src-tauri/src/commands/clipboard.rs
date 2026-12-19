@@ -441,13 +441,25 @@ pub async fn get_rich_preview(
 ) -> Result<RichPreview, String> {
     let db = app_handle.state::<SqlitePool>();
 
-    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT html_path FROM items WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&*db)
-        .await
-        .map_err(|e| e.to_string())?;
+    let row: Option<(Option<String>, i32)> =
+        sqlx::query_as("SELECT html_path, type FROM items WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&*db)
+            .await
+            .map_err(|e| e.to_string())?;
 
-    let Some((Some(path),)) = row else {
+    let Some((path, item_type)) = row else {
+        return Ok(RichPreview { html: None });
+    };
+
+    // 网址(Link)条目不提供富文本预览:历史数据里可能还带着浏览器写进
+    // HTML Format 的「<a href>页面标题</a>」,渲染出来会让用户以为
+    // 「复制的网址被自动解析了」。一律退回纯文本(前端显示 URL 本身)。
+    if item_type == crate::models::clipboard_type::ClipboardType::Link as i32 {
+        return Ok(RichPreview { html: None });
+    }
+
+    let Some(path) = path else {
         return Ok(RichPreview { html: None });
     };
 

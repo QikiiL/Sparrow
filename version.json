@@ -1,7 +1,7 @@
 {
-  "version": "1.1.4",
-  "notes": "1.1.4 新增单实例：重复启动不再新开进程和托盘图标，而是唤出已运行的面板；开机自启的 --minimized 二次触发不会弹窗。\n升级说明：直接覆盖安装即可，config/ 与 data/ 保留。",
-  "github": "https://github.com/QikiiL/Sparrow/releases/tag/v1.1.4",
+  "version": "1.1.5",
+  "notes": "1.1.5 修复：复制网址时不再把浏览器附带的 HTML 标题（如「页面标题 - 站点名」）当富文本预览显示——网址条目现在一律按纯文本保存与粘贴。\n升级说明：直接覆盖安装即可，config/ 与 data/ 保留。",
+  "github": "https://github.com/QikiiL/Sparrow/releases/tag/v1.1.5",
   "lanzou": "https://wwbwp.lanzoul.com/b00ybd8mej",
   "lanzou_password": "bdlx"
 }

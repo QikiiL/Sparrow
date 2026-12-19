@@ -143,6 +143,15 @@ fn assemble_text_capture(
     rtf_bytes: Option<Vec<u8>>,
     source_process: Option<String>,
 ) -> CapturedContent {
+    // 网址(Link)条目一律按纯文本存:浏览器复制链接时 HTML Format 里往往带
+    // 「<a href=…>页面标题</a>」,存下来会被富文本预览渲染成网页标题 ——
+    // 用户看到的就是「复制的网址被自动解析了」。URL 本身已是完整内容,
+    // 不需要也不应该带富格式(粘贴回富文本目标也会变成标题超链接)。
+    let (html_bytes, rtf_bytes) = if item_type == ClipboardType::Link as i32 {
+        (None, None)
+    } else {
+        (html_bytes, rtf_bytes)
+    };
     CapturedContent {
         content: text,
         item_type,
@@ -732,9 +741,25 @@ mod tests {
 
     #[test]
     fn html_only_capture_keeps_rtf_none() {
-        let c = cap("t", ClipboardType::Link as i32, Some(b"<a/>".to_vec()), None);
+        let c = cap("t", ClipboardType::Text as i32, Some(b"<a/>".to_vec()), None);
         assert!(c.html_bytes.is_some());
         assert!(c.rtf_bytes.is_none());
+    }
+
+    #[test]
+    fn link_capture_drops_html_and_rtf() {
+        // 浏览器复制网址时带上来的 HTML(常含「<a href>页面标题</a>」)必须丢弃,
+        // 否则富文本预览会把 URL 显示成网页标题(用户以为「网址被自动解析」)
+        let c = cap(
+            "https://gitee.com/QikiiL/x",
+            ClipboardType::Link as i32,
+            Some(b"<a href=\"https://gitee.com/QikiiL/x\">marketing-tools - Gitee.com</a>".to_vec()),
+            Some(b"{\\rtf1}".to_vec()),
+        );
+        assert!(c.html_bytes.is_none());
+        assert!(c.rtf_bytes.is_none());
+        assert_eq!(c.content, "https://gitee.com/QikiiL/x");
+        assert_eq!(c.item_type, ClipboardType::Link as i32);
     }
 
     // ---------- 落盘文件名 ----------
