@@ -1,7 +1,7 @@
 {
-  "version": "1.1.6",
-  "notes": "1.1.6 修复：重复内容自动合并并给 content_hash 加唯一约束；剪贴板采集与云同步写入改为幂等，失败后自动重试；富文本/格式文件按引用计数保护，清理与编辑不再误删；前端富文本预览缓存按 html_path 隔离，失败结果不再永久缓存，条目编辑后不再显示旧内容。\n升级说明：直接覆盖安装即可，config/ 与 data/ 保留。",
-  "github": "https://github.com/QikiiL/Sparrow/releases/tag/v1.1.6",
+  "version": "1.1.7",
+  "notes": "1.1.7 新增「琉光」界面风格：玻璃渐变材质（导航与状态区半透明、列表保持高可读），可在 设置 → 界面风格 中切换。\n升级说明：直接覆盖安装即可，config/ 与 data/ 保留。",
+  "github": "https://github.com/QikiiL/Sparrow/releases/tag/v1.1.7",
   "lanzou": "https://wwbwp.lanzoul.com/b00ybd8mej",
   "lanzou_password": "bdlx"
 }

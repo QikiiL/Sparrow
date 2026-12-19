@@ -489,7 +489,7 @@ export function SettingsPanel({ isOpen, onClose }: Props) {
             {/* 界面风格:即选即生效(只改 state,effect 写 dataset + localStorage,不调 invoke) */}
             <div className="px-3.5 py-[11px]">
               <div className="text-[12.5px] font-medium">界面风格</div>
-              <p className="mt-[2px] text-[11px] text-faint">即选即生效；浮笺为默认</p>
+              <p className="mt-[2px] text-[11px] text-faint">即选即生效，琉光呈现玻璃渐变效果</p>
               <div
                 role="radiogroup"
                 aria-label="界面风格"
