@@ -2,11 +2,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { STYLE_KEY, UI_STYLES, normalizeStyle, readStoredStyle, rowEstimate } from '../uiStyle';
 
 describe('normalizeStyle', () => {
-  it('四个合法风格 id 原样返回', () => {
+  it('三个合法风格 id 原样返回', () => {
     expect(normalizeStyle('fuji')).toBe('fuji');
     expect(normalizeStyle('swiss')).toBe('swiss');
     expect(normalizeStyle('mist')).toBe('mist');
-    expect(normalizeStyle('glass')).toBe('glass');
   });
 
   it('缺失值(null)回落浮笺', () => {
@@ -60,10 +59,9 @@ describe('rowEstimate', () => {
     expect(rowEstimate('fuji')).toBe(55);
   });
 
-  it('各风格使用对应的估算行高', () => {
+  it('瑞士索引 52 / 雾绿工作台 72(60 行高 + 12 行间隙)', () => {
     expect(rowEstimate('swiss')).toBe(52);
     expect(rowEstimate('mist')).toBe(72);
-    expect(rowEstimate('glass')).toBe(56);
   });
 
   it('每个风格 id 都有估计值,且互不相同', () => {
@@ -74,8 +72,8 @@ describe('rowEstimate', () => {
 });
 
 describe('UI_STYLES', () => {
-  it('四项且顺序为 浮笺 / 瑞士索引 / 雾绿工作台 / 琉光', () => {
-    expect(UI_STYLES.map((s) => s.value)).toEqual(['fuji', 'swiss', 'mist', 'glass']);
-    expect(UI_STYLES.map((s) => s.label)).toEqual(['浮笺', '瑞士索引', '雾绿工作台', '琉光']);
+  it('三项且顺序为 浮笺 / 瑞士索引 / 雾绿工作台', () => {
+    expect(UI_STYLES.map((s) => s.value)).toEqual(['fuji', 'swiss', 'mist']);
+    expect(UI_STYLES.map((s) => s.label)).toEqual(['浮笺', '瑞士索引', '雾绿工作台']);
   });
 });
