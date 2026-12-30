@@ -5,7 +5,7 @@
  * 这里不碰 DOM 之外的东西,便于单测(见 __tests__/uiStyle.test.ts)。
  */
 
-export type UiStyle = 'fuji' | 'swiss' | 'mist';
+export type UiStyle = 'fuji' | 'swiss' | 'mist' | 'glass';
 
 /** localStorage 键名;与 theme 同级(都是纯前端渲染偏好,不进 AppSettings) */
 export const STYLE_KEY = 'ui-style';
@@ -14,11 +14,12 @@ export const UI_STYLES = [
   { value: 'fuji', label: '浮笺' },
   { value: 'swiss', label: '瑞士索引' },
   { value: 'mist', label: '雾绿工作台' },
+  { value: 'glass', label: '柔雾玻璃' },
 ] as const;
 
 /** 未知 / 缺失 / 脏值一律回落浮笺,老用户零迁移 */
 export function normalizeStyle(v: string | null): UiStyle {
-  return v === 'swiss' || v === 'mist' ? v : 'fuji';
+  return v === 'swiss' || v === 'mist' || v === 'glass' ? v : 'fuji';
 }
 
 export function readStoredStyle(): UiStyle {
@@ -31,7 +32,7 @@ export function readStoredStyle(): UiStyle {
  * 只是"估计":真实行高仍由 measureElement 量出,风格切换后由调用方
  * virtualizer.measure() 重算,否则已滚动的长列表会按旧估计错位。
  */
-const ROW_ESTIMATE: Record<UiStyle, number> = { fuji: 55, swiss: 52, mist: 72 };
+const ROW_ESTIMATE: Record<UiStyle, number> = { fuji: 55, swiss: 52, mist: 72, glass: 68 };
 
 export function rowEstimate(style: UiStyle): number {
   return ROW_ESTIMATE[style];

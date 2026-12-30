@@ -1,4 +1,5 @@
 import { memo, useState, useEffect, useCallback, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { useClipboardStore } from '../stores/clipboardStore';
 import { useContinuousPasteStore } from '../stores/continuousPasteStore';
@@ -147,6 +148,8 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     return () => window.removeEventListener('resize', onResize);
   }, []);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const groupButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [groupMenuPosition, setGroupMenuPosition] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   // 悬停「眼睛」时的全文气泡:position:fixed 跟随按钮矩形定位,
   // 不参与虚拟列表的行高计算,避免悬停时列表抖动。
   // 气泡可交互(pointer-events 默认值):滚轮直接滚动浏览长文本,
@@ -172,6 +175,46 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   const boxOrder = useContinuousPasteStore((s) => s.orderById.get(item.id) ?? null);
   // 已粘贴标记只在框选模式内生效:模式结束后 pastedIds 残留也不该继续高亮
   const boxUsed = useContinuousPasteStore((s) => s.mode && s.pastedIds.has(item.id));
+
+  const handleToggleGroupMenu = useCallback((e: React.MouseEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (groupMenuOpen) {
+      setGroupMenuOpen(false);
+      return;
+    }
+
+    // 菜单传送到 body 后使用按钮的视口坐标定位,不再受行的 backdrop-filter
+    // 堆叠上下文或虚拟列表 overflow 裁切影响。
+    const rect = groupButtonRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const menuWidth = 180;
+    const estimatedHeight = Math.min(300, Math.max(48, (groups.length + 1) * 32 + 8));
+    const spaceBelow = window.innerHeight - rect.bottom - 8;
+    const spaceAbove = rect.top - 8;
+    const openAbove = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+    const available = openAbove ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(72, Math.min(estimatedHeight, available));
+    const left = Math.min(
+      Math.max(8, rect.right - menuWidth),
+      Math.max(8, window.innerWidth - menuWidth - 8),
+    );
+    const desiredTop = openAbove ? rect.top - maxHeight - 4 : rect.bottom + 4;
+    const top = Math.min(Math.max(8, desiredTop), Math.max(8, window.innerHeight - maxHeight - 8));
+    setGroupMenuPosition({ left, top, maxHeight });
+    setGroupMenuOpen(true);
+  }, [groupMenuOpen, groups.length]);
+
+  // 滚动会改变按钮与菜单的相对位置,关闭菜单避免它漂离触发按钮。
+  useEffect(() => {
+    if (!groupMenuOpen) return;
+    const closeMenu = () => setGroupMenuOpen(false);
+    window.addEventListener('scroll', closeMenu, true);
+    window.addEventListener('resize', closeMenu);
+    return () => {
+      window.removeEventListener('scroll', closeMenu, true);
+      window.removeEventListener('resize', closeMenu);
+    };
+  }, [groupMenuOpen]);
 
   useEffect(() => () => window.clearTimeout(tipCloseTimer.current), []);
 
@@ -344,13 +387,10 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
             <p className="text-[13px] leading-snug text-ink truncate @max-narrow:text-[12.5px] @min-wide:text-[13.5px]">{formatImageTitle(item.created_at)}</p>
             <p className="mt-0.5 text-[11px] text-faint tabular-nums truncate @max-narrow:hidden">{metaParts.join(' · ')}</p>
           </div>
-          {mousePos && (
+          {mousePos && createPortal(
             <div
-              className="fixed z-[9999] pointer-events-none"
-              style={{
-                left: previewX,
-                top: previewY,
-              }}
+              className="fixed z-[10001] pointer-events-none"
+              style={{ left: previewX, top: previewY }}
             >
               <div className="clip-dialog bg-surface rounded-lg shadow-dialog border border-hairline p-2">
                 <img
@@ -360,7 +400,8 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
                   style={{ maxWidth: imgW, maxHeight: imgH }}
                 />
               </div>
-            </div>
+            </div>,
+            document.body,
           )}
         </div>
       );
@@ -458,7 +499,8 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
             </button>
             <button
               onMouseDown={(e) => e.preventDefault()}
-              onClick={(e) => { e.stopPropagation(); setGroupMenuOpen((v) => !v); }}
+              ref={groupButtonRef}
+              onClick={handleToggleGroupMenu}
               className="flex items-center justify-center w-[26px] h-[26px] rounded-[7px] text-faint hover:bg-hairline hover:text-muted transition-colors @max-narrow:w-[22px] @max-narrow:h-[22px]"
               title={item.group_id !== null ? '更改分组' : '归入分组'}
             >
@@ -476,13 +518,13 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
         </div>
         )}
       </div>
-      {contentTip && (
+      {contentTip && createPortal(
         <div
           // 外层只负责定位与 flipUp 的 translateY,动画用仅含 opacity 的 clip-fade-in:
           // clip-pop-in 会在动画结束时把 transform 覆盖为 none,导致向上弹出的气泡跳位。
           // 气泡可交互:滚轮滚动浏览全文;enter 取消按钮 leave 安排的延时关闭,
           // leave 重新安排;stopPropagation 防止点击气泡触发卡片「点击即粘贴」
-          className="fixed z-[9999] clip-fade-in"
+          className="fixed z-[10002] clip-fade-in"
           style={{
             left: contentTip.left,
             top: contentTip.top,
@@ -513,13 +555,15 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               </p>
             </div>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
-      {groupMenuOpen && (
+      {groupMenuOpen && groupMenuPosition && createPortal(
         <>
-          <div className="fixed inset-0 z-40" onClick={(e) => { e.stopPropagation(); setGroupMenuOpen(false); }} />
+          <div className="fixed inset-0 z-[10000]" onClick={(e) => { e.stopPropagation(); setGroupMenuOpen(false); }} />
           <div
-            className="clip-dialog absolute right-[10px] top-full mt-1 z-50 min-w-[140px] bg-surface rounded-lg shadow-dialog border border-hairline py-1"
+            className="clip-dialog fixed z-[10003] min-w-[140px] w-[180px] bg-surface rounded-lg shadow-dialog border border-hairline py-1 overflow-y-auto"
+            style={{ left: groupMenuPosition.left, top: groupMenuPosition.top, maxHeight: groupMenuPosition.maxHeight }}
             onClick={(e) => e.stopPropagation()}
           >
             <button
@@ -545,7 +589,8 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               <p className="px-3 py-1.5 text-[11px] text-faint">暂无分组,可在分组栏新建</p>
             )}
           </div>
-        </>
+        </>,
+        document.body,
       )}
       {boxMode && boxSelected && !boxUsed && boxOrder !== null && (
         // 粘贴顺序徽标:按点选先后 —— 先点的第 1 条,后点的依次排后
